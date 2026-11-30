@@ -53,6 +53,52 @@ def test_adapter_merges_tokens_into_words_from_centiseconds() -> None:
     assert (world.start, world.end, world.prob) == (0.4, 0.88, 0.7)
 
 
+class ByteFallbackNative:
+    _TEXT = [b"[_BEG_]", "这是".encode(), b"\xe4\xb8", b"\xad", "文".encode(), " OK".encode()]
+    _DATA = [
+        SimpleNamespace(t0=0, t1=0, p=0.5),
+        SimpleNamespace(t0=10, t1=30, p=0.9),
+        SimpleNamespace(t0=30, t1=40, p=0.8),
+        SimpleNamespace(t0=40, t1=50, p=0.7),
+        SimpleNamespace(t0=50, t1=60, p=0.6),
+        SimpleNamespace(t0=60, t1=80, p=0.5),
+    ]
+
+    def whisper_full_n_tokens(self, ctx: object, segment: int) -> int:
+        return len(self._TEXT)
+
+    def whisper_full_get_token_text(self, ctx: object, segment: int, token: int) -> bytes:
+        return self._TEXT[token]
+
+    def whisper_full_get_token_data(self, ctx: object, segment: int, token: int) -> object:
+        return self._DATA[token]
+
+
+def test_adapter_joins_byte_fallback_tokens_before_decoding() -> None:
+    words = _segment_words(object(), ByteFallbackNative(), 0) or []
+
+    assert [(w.word, w.start, w.end, w.prob) for w in words] == [
+        ("这是中文", 0.1, 0.6, 0.9),
+        ("OK", 0.6, 0.8, 0.5),
+    ]
+
+
+class StrictDecodingNative(Native):
+    def whisper_full_get_token_text(self, ctx: object, segment: int, token: int) -> str:
+        if token == 2:
+            raise UnicodeDecodeError("utf-8", b"\xe4\xb8", 0, 2, "unexpected end of data")
+        return super().whisper_full_get_token_text(ctx, segment, token)
+
+
+def test_adapter_falls_back_to_one_segment_word_when_tokens_cannot_be_decoded() -> None:
+    words = _segment_words(object(), StrictDecodingNative(), 0)
+    segments = _to_segments([SimpleNamespace(t0=10, t1=90, text=" 这是中文 ")], [words])
+
+    assert [(w.word, w.start, w.end, w.prob) for w in segments[0].words or []] == [
+        ("这是中文", 0.1, 0.9, None),
+    ]
+
+
 def test_vad_recall_looks_back_only_after_a_long_gap() -> None:
     previous = SpeechRegion(10.0, 12.0)
 
