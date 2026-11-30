@@ -573,58 +573,67 @@ def _offset_segments(
     return result
 
 
-def _to_segments(raw: list[Any], words: list[list[Word]]) -> list[Segment]:
+def _to_segments(raw: list[Any], words: Sequence[list[Word] | None]) -> list[Segment]:
     return [
         Segment(
             id=i,
             start=_seconds(seg.t0),
             end=_seconds(seg.t1),
             text=str(seg.text).strip(),
-            words=words[i] or None,
+            words=_whole_segment_word(seg) if words[i] is None else words[i] or None,
         )
         for i, seg in enumerate(raw)
     ]
 
 
-def _words_from_context(ctx: Any, native: Any) -> list[list[Word]]:
+def _whole_segment_word(seg: Any) -> list[Word] | None:
+    text = str(seg.text).strip()
+    start, end = _seconds(seg.t0), _seconds(seg.t1)
+    if not text or end <= start:
+        return None
+    return [Word(word=text, start=start, end=end, prob=None)]
+
+
+def _words_from_context(ctx: Any, native: Any) -> list[list[Word] | None]:
     return [
         _segment_words(ctx, native, i)
         for i in range(native.whisper_full_n_segments(ctx))
     ]
 
 
-def _segment_words(ctx: Any, native: Any, segment: int) -> list[Word]:
+def _segment_words(ctx: Any, native: Any, segment: int) -> list[Word] | None:
     """Merge whisper's sub-word tokens into whole words.
 
     Tokens are BPE pieces: a leading space marks a word start; pieces without
     one — and trailing punctuation — continue the current word. Special tokens
     (``[_...]``) carry no usable text and are skipped.
     """
-    words: list[Word] = []
-    for i in range(native.whisper_full_n_tokens(ctx, segment)):
-        raw = str(native.whisper_full_get_token_text(ctx, segment, i))
+    try:
+        tokens = [
+            _token_bytes(native.whisper_full_get_token_text(ctx, segment, i))
+            for i in range(native.whisper_full_n_tokens(ctx, segment))
+        ]
+    except UnicodeDecodeError:
+        return None
+    pieces: list[tuple[bytes, float, float, float | None]] = []
+    for i, raw in enumerate(tokens):
         text = raw.strip()
-        if not text or text.startswith("[_"):
+        if not text or text.startswith(b"[_"):
             continue
         data = native.whisper_full_get_token_data(ctx, segment, i)
-        if raw.startswith(" ") or not words:
-            words.append(
-                Word(
-                    word=text,
-                    start=_seconds(data.t0),
-                    end=_seconds(data.t1),
-                    prob=_probability(data.p),
-                )
-            )
+        if raw.startswith(b" ") or not pieces:
+            pieces.append((text, _seconds(data.t0), _seconds(data.t1), _probability(data.p)))
         else:  # continuation / trailing punctuation -> extend the current word
-            head = words[-1]
-            words[-1] = Word(
-                word=head.word + text,
-                start=head.start,
-                end=_seconds(data.t1),
-                prob=head.prob,
-            )
-    return words
+            head, start, _, prob = pieces[-1]
+            pieces[-1] = (head + text, start, _seconds(data.t1), prob)
+    return [
+        Word(word=text.decode("utf-8", "replace"), start=start, end=end, prob=prob)
+        for text, start, end, prob in pieces
+    ]
+
+
+def _token_bytes(value: bytes | str) -> bytes:
+    return value if isinstance(value, bytes) else str(value).encode("utf-8")
 
 
 def _seconds(cs: int) -> float:
